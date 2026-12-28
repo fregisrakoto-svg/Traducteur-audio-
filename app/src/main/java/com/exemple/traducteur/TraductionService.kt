@@ -19,6 +19,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.TextView
@@ -32,6 +33,7 @@ import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.File
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
 
@@ -42,14 +44,14 @@ class TraductionService : Service() {
         const val ACTION_STOP = "com.exemple.traducteur.STOP"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "data"
+        const val EXTRA_LANGUE = "langue"
+        const val EXTRA_VOCAL = "vocal"
 
         private const val CANAL_ID = "traduction"
         private const val NOTIF_ID = 1
         private const val FREQ_CAPTURE = 48000   // fréquence de capture système
         private const val FREQ_VOSK = 16000      // fréquence attendue par Vosk
         private const val FACTEUR = FREQ_CAPTURE / FREQ_VOSK // = 3
-        private const val URL_MODELE =
-            "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
     }
 
     private var projection: MediaProjection? = null
@@ -57,10 +59,11 @@ class TraductionService : Service() {
     private var modele: Model? = null
     private var reconnaissance: Recognizer? = null
     private var traducteur: Translator? = null
+    private var tts: TextToSpeech? = null
+    private var lireAVoix = false
     private var thread: Thread? = null
     @Volatile private var actif = false
 
-    // Numéro de la dernière traduction provisoire : les traductions plus anciennes sont ignorées
     private val numeroPartiel = AtomicInteger(0)
 
     private lateinit var fenetre: WindowManager
@@ -90,6 +93,10 @@ class TraductionService : Service() {
         val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
         if (data == null) { arreter(); return }
 
+        val langue = Langues.parCode(intent.getStringExtra(EXTRA_LANGUE) ?: "en")
+        lireAVoix = intent.getBooleanExtra(EXTRA_VOCAL, false)
+        if (lireAVoix) initialiserVoix()
+
         val mpm = getSystemService(MediaProjectionManager::class.java)
         projection = mpm.getMediaProjection(code, data)
         projection?.registerCallback(object : MediaProjection.Callback() {
@@ -98,14 +105,14 @@ class TraductionService : Service() {
 
         afficherSousTitres()
 
-        // 1) Modèle de reconnaissance vocale : téléchargé au premier lancement
-        preparerModele { m ->
+        // 1) Modèle vocal de la langue choisie, téléchargé au premier usage
+        preparerModele(langue) { m ->
             modele = m
             reconnaissance = Recognizer(m, FREQ_VOSK.toFloat())
-            // 2) Traduction anglais -> français (modèle ML Kit téléchargé une fois)
+            // 2) Traduction langue choisie -> français (modèle ML Kit téléchargé une fois)
             traducteur = Translation.getClient(
                 TranslatorOptions.Builder()
-                    .setSourceLanguage(TranslateLanguage.ENGLISH)
+                    .setSourceLanguage(langue.codeMlKit)
                     .setTargetLanguage(TranslateLanguage.FRENCH)
                     .build()
             )
@@ -114,16 +121,33 @@ class TraductionService : Service() {
         }
     }
 
-    /** Télécharge et décompresse le modèle Vosk s'il n'est pas déjà présent. */
-    private fun preparerModele(onPret: (Model) -> Unit) {
+    /** Prépare la lecture vocale en français. Le son de la voix n'est pas capturé, donc pas de boucle. */
+    private fun initialiserVoix() {
+        tts = TextToSpeech(this) { statut ->
+            if (statut == TextToSpeech.SUCCESS) {
+                tts?.language = Locale.FRANCE
+                tts?.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+            } else {
+                afficher("Synthèse vocale indisponible")
+            }
+        }
+    }
+
+    /** Télécharge et décompresse le modèle Vosk de la langue s'il n'est pas déjà présent. */
+    private fun preparerModele(langue: Langue, onPret: (Model) -> Unit) {
         Thread {
             try {
-                val racine = File(filesDir, "vosk")
+                val racine = File(filesDir, "vosk/${langue.code}")
                 val dossier = trouverModele(racine) ?: run {
-                    afficher("Téléchargement du modèle vocal (environ 40 Mo)…")
+                    afficher("Téléchargement du modèle ${langue.nom} (environ 40 à 50 Mo)…")
                     racine.mkdirs()
                     val zip = File(racine, "modele.zip")
-                    URL(URL_MODELE).openStream().use { entree ->
+                    URL(langue.urlModele).openStream().use { entree ->
                         zip.outputStream().use { sortie -> entree.copyTo(sortie) }
                     }
                     afficher("Décompression du modèle…")
@@ -194,8 +218,7 @@ class TraductionService : Service() {
 
     /**
      * Lit l'audio stéréo 48 kHz, le passe en mono 16 kHz et le donne à Vosk.
-     * Les mots en cours de prononciation sont traduits tout de suite ; la phrase
-     * complète remplace ensuite la traduction provisoire.
+     * Les mots en cours sont traduits tout de suite ; la phrase complète remplace ensuite.
      */
     private fun boucleAudio() {
         val tampon = ShortArray(8192)
@@ -220,12 +243,10 @@ class TraductionService : Service() {
 
             val reco = reconnaissance ?: break
             if (reco.acceptWaveForm(sortie, o)) {
-                // Phrase complète : traduction définitive
                 val texte = JSONObject(reco.result).optString("text")
                 if (texte.isNotBlank()) traduire(texte, definitive = true)
                 dernierPartiel = ""
             } else {
-                // Mots en cours : traduction provisoire, seulement si le texte a changé
                 val partiel = JSONObject(reco.partialResult).optString("partial")
                 if (partiel.isNotBlank() && partiel != dernierPartiel) {
                     dernierPartiel = partiel
@@ -235,13 +256,16 @@ class TraductionService : Service() {
         }
     }
 
-    private fun traduire(anglais: String, definitive: Boolean) {
+    private fun traduire(texteSource: String, definitive: Boolean) {
         val t = traducteur ?: return
         val numero = if (definitive) 0 else numeroPartiel.incrementAndGet()
-        t.translate(anglais)
+        t.translate(texteSource)
             .addOnSuccessListener { fr ->
-                // Une traduction provisoire périmée (une plus récente existe) est ignorée
                 if (definitive || numero == numeroPartiel.get()) afficher(fr)
+                // Seules les phrases complètes sont lues à voix haute
+                if (definitive && lireAVoix) {
+                    tts?.speak(fr, TextToSpeech.QUEUE_ADD, null, System.nanoTime().toString())
+                }
             }
     }
 
@@ -282,6 +306,7 @@ class TraductionService : Service() {
         reconnaissance?.close(); reconnaissance = null
         modele?.close(); modele = null
         traducteur?.close(); traducteur = null
+        tts?.stop(); tts?.shutdown(); tts = null
         projection?.stop(); projection = null
         sousTitres?.let { try { fenetre.removeView(it) } catch (_: Exception) {} }
         sousTitres = null
@@ -307,4 +332,26 @@ class TraductionService : Service() {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
+}
+
+/** Une langue source : son code, son nom affiché, son modèle vocal Vosk et son code ML Kit. */
+data class Langue(
+    val code: String,
+    val nom: String,
+    val urlModele: String,
+    val codeMlKit: String
+)
+
+object Langues {
+    private const val BASE = "https://alphacephei.com/vosk/models/"
+
+    val TOUTES = listOf(
+        Langue("en", "Anglais", BASE + "vosk-model-small-en-us-0.15.zip", TranslateLanguage.ENGLISH),
+        Langue("es", "Espagnol", BASE + "vosk-model-small-es-0.42.zip", TranslateLanguage.SPANISH),
+        Langue("ar", "Arabe (tunisien)", BASE + "vosk-model-small-ar-tn-0.1-linto-2.2.0.zip", TranslateLanguage.ARABIC),
+        Langue("zh", "Mandarin", BASE + "vosk-model-small-cn-0.22.zip", TranslateLanguage.CHINESE),
+        Langue("ja", "Japonais", BASE + "vosk-model-small-ja-0.22.zip", TranslateLanguage.JAPANESE)
+    )
+
+    fun parCode(code: String): Langue = TOUTES.firstOrNull { it.code == code } ?: TOUTES[0]
 }
