@@ -32,6 +32,7 @@ import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.File
 import java.net.URL
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
 
 class TraductionService : Service() {
@@ -58,6 +59,9 @@ class TraductionService : Service() {
     private var traducteur: Translator? = null
     private var thread: Thread? = null
     @Volatile private var actif = false
+
+    // Numéro de la dernière traduction provisoire : les traductions plus anciennes sont ignorées
+    private val numeroPartiel = AtomicInteger(0)
 
     private lateinit var fenetre: WindowManager
     private var sousTitres: TextView? = null
@@ -188,9 +192,14 @@ class TraductionService : Service() {
         afficher("Écoute de l'audio…")
     }
 
-    /** Lit l'audio stéréo 48 kHz, le passe en mono 16 kHz et le donne à Vosk. */
+    /**
+     * Lit l'audio stéréo 48 kHz, le passe en mono 16 kHz et le donne à Vosk.
+     * Les mots en cours de prononciation sont traduits tout de suite ; la phrase
+     * complète remplace ensuite la traduction provisoire.
+     */
     private fun boucleAudio() {
         val tampon = ShortArray(8192)
+        var dernierPartiel = ""
         while (actif) {
             val lus = recorder?.read(tampon, 0, tampon.size) ?: break
             if (lus <= 0) continue
@@ -211,21 +220,29 @@ class TraductionService : Service() {
 
             val reco = reconnaissance ?: break
             if (reco.acceptWaveForm(sortie, o)) {
+                // Phrase complète : traduction définitive
                 val texte = JSONObject(reco.result).optString("text")
-                if (texte.isNotBlank()) traduire(texte)
+                if (texte.isNotBlank()) traduire(texte, definitive = true)
+                dernierPartiel = ""
             } else {
+                // Mots en cours : traduction provisoire, seulement si le texte a changé
                 val partiel = JSONObject(reco.partialResult).optString("partial")
-                if (partiel.isNotBlank()) afficher("… $partiel")
+                if (partiel.isNotBlank() && partiel != dernierPartiel) {
+                    dernierPartiel = partiel
+                    traduire(partiel, definitive = false)
+                }
             }
         }
     }
 
-    private fun traduire(anglais: String) {
-        val t = traducteur
-        if (t == null) { afficher(anglais); return }
+    private fun traduire(anglais: String, definitive: Boolean) {
+        val t = traducteur ?: return
+        val numero = if (definitive) 0 else numeroPartiel.incrementAndGet()
         t.translate(anglais)
-            .addOnSuccessListener { fr -> afficher(fr) }
-            .addOnFailureListener { afficher(anglais) }
+            .addOnSuccessListener { fr ->
+                // Une traduction provisoire périmée (une plus récente existe) est ignorée
+                if (definitive || numero == numeroPartiel.get()) afficher(fr)
+            }
     }
 
     private fun afficher(texte: String) {
