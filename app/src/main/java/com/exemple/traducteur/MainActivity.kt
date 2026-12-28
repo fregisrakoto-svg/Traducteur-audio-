@@ -8,8 +8,13 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +22,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
+
+    private var langueChoisie: Langue = Langues.TOUTES[0]
+    private var lireAVoix = true
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -36,6 +44,8 @@ class MainActivity : AppCompatActivity() {
                 action = TraductionService.ACTION_START
                 putExtra(TraductionService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(TraductionService.EXTRA_DATA, result.data)
+                putExtra(TraductionService.EXTRA_LANGUE, langueChoisie.code)
+                putExtra(TraductionService.EXTRA_VOCAL, lireAVoix)
             }
             ContextCompat.startForegroundService(this, intent)
         }
@@ -45,9 +55,27 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         val titre = TextView(this).apply {
-            text = "Traduction audio EN → FR"
+            text = "Traduction audio vers le français"
             textSize = 22f
             gravity = Gravity.CENTER
+        }
+        val choix = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                Langues.TOUTES.map { it.nom }
+            )
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    langueChoisie = Langues.TOUTES[pos]
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        val vocal = CheckBox(this).apply {
+            text = "Lire la traduction à voix haute"
+            isChecked = lireAVoix
+            setOnCheckedChangeListener { _, coche -> lireAVoix = coche }
         }
         val demarrer = Button(this).apply {
             text = "Démarrer"
@@ -66,6 +94,8 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(64, 64, 64, 64)
             addView(titre)
+            addView(choix)
+            addView(vocal)
             addView(demarrer)
             addView(arreter)
         })
