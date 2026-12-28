@@ -30,7 +30,9 @@ import com.google.mlkit.nl.translate.TranslatorOptions
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
-import org.vosk.android.StorageService
+import java.io.File
+import java.net.URL
+import java.util.zip.ZipInputStream
 
 class TraductionService : Service() {
 
@@ -45,7 +47,8 @@ class TraductionService : Service() {
         private const val FREQ_CAPTURE = 48000   // fréquence de capture système
         private const val FREQ_VOSK = 16000      // fréquence attendue par Vosk
         private const val FACTEUR = FREQ_CAPTURE / FREQ_VOSK // = 3
-        private const val DOSSIER_MODELE = "model-en" // assets/model-en (modèle Vosk anglais)
+        private const val URL_MODELE =
+            "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
     }
 
     private var projection: MediaProjection? = null
@@ -91,23 +94,68 @@ class TraductionService : Service() {
 
         afficherSousTitres()
 
-        // 1) Modèle de reconnaissance vocale (copié depuis assets au premier lancement)
-        StorageService.unpack(this, DOSSIER_MODELE, "model",
-            { m ->
-                modele = m
-                reconnaissance = Recognizer(m, FREQ_VOSK.toFloat())
-                // 2) Traduction anglais -> français (modèle téléchargé une fois)
-                traducteur = Translation.getClient(
-                    TranslatorOptions.Builder()
-                        .setSourceLanguage(TranslateLanguage.ENGLISH)
-                        .setTargetLanguage(TranslateLanguage.FRENCH)
-                        .build()
-                )
-                traducteur?.downloadModelIfNeeded()
-                demarrerCapture()
-            },
-            { e -> afficher("Erreur modèle : ${e.message}") }
-        )
+        // 1) Modèle de reconnaissance vocale : téléchargé au premier lancement
+        preparerModele { m ->
+            modele = m
+            reconnaissance = Recognizer(m, FREQ_VOSK.toFloat())
+            // 2) Traduction anglais -> français (modèle ML Kit téléchargé une fois)
+            traducteur = Translation.getClient(
+                TranslatorOptions.Builder()
+                    .setSourceLanguage(TranslateLanguage.ENGLISH)
+                    .setTargetLanguage(TranslateLanguage.FRENCH)
+                    .build()
+            )
+            traducteur?.downloadModelIfNeeded()
+            demarrerCapture()
+        }
+    }
+
+    /** Télécharge et décompresse le modèle Vosk s'il n'est pas déjà présent. */
+    private fun preparerModele(onPret: (Model) -> Unit) {
+        Thread {
+            try {
+                val racine = File(filesDir, "vosk")
+                val dossier = trouverModele(racine) ?: run {
+                    afficher("Téléchargement du modèle vocal (environ 40 Mo)…")
+                    racine.mkdirs()
+                    val zip = File(racine, "modele.zip")
+                    URL(URL_MODELE).openStream().use { entree ->
+                        zip.outputStream().use { sortie -> entree.copyTo(sortie) }
+                    }
+                    afficher("Décompression du modèle…")
+                    decompresser(zip, racine)
+                    zip.delete()
+                    trouverModele(racine)
+                        ?: throw IllegalStateException("modèle introuvable après décompression")
+                }
+                onPret(Model(dossier.absolutePath))
+            } catch (e: Exception) {
+                afficher("Erreur modèle : ${e.message}")
+            }
+        }.apply { name = "preparation-modele"; start() }
+    }
+
+    /** Cherche le dossier qui contient le sous-dossier « am », signe d'un modèle Vosk valide. */
+    private fun trouverModele(racine: File): File? =
+        racine.walkTopDown()
+            .maxDepth(2)
+            .firstOrNull { it.isDirectory && File(it, "am").exists() }
+
+    private fun decompresser(zip: File, destination: File) {
+        ZipInputStream(zip.inputStream()).use { zis ->
+            var entree = zis.nextEntry
+            while (entree != null) {
+                val fichier = File(destination, entree.name)
+                if (entree.isDirectory) {
+                    fichier.mkdirs()
+                } else {
+                    fichier.parentFile?.mkdirs()
+                    fichier.outputStream().use { zis.copyTo(it) }
+                }
+                zis.closeEntry()
+                entree = zis.nextEntry
+            }
+        }
     }
 
     @SuppressLint("MissingPermission") // permission RECORD_AUDIO demandée dans MainActivity
@@ -158,7 +206,7 @@ class TraductionService : Service() {
                 sortie[o] = (mono and 0xFF).toByte()
                 sortie[o + 1] = ((mono shr 8) and 0xFF).toByte()
                 o += 2
-                f += FACTEUR // sous-échantillonnage simple (un filtre anti-repliement améliorerait la qualité)
+                f += FACTEUR // sous-échantillonnage simple
             }
 
             val reco = reconnaissance ?: break
