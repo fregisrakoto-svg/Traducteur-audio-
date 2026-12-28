@@ -34,7 +34,7 @@ import org.vosk.Recognizer
 import java.io.File
 import java.net.URL
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
 
 class TraductionService : Service() {
@@ -54,6 +54,9 @@ class TraductionService : Service() {
         private const val FACTEUR = FREQ_CAPTURE / FREQ_VOSK // = 3
     }
 
+    /** Une traduction provisoire en attente, avec la génération de phrase à laquelle elle appartient. */
+    private data class Partiel(val texte: String, val generation: Int)
+
     private var projection: MediaProjection? = null
     private var recorder: AudioRecord? = null
     private var modele: Model? = null
@@ -64,7 +67,11 @@ class TraductionService : Service() {
     private var thread: Thread? = null
     @Volatile private var actif = false
 
-    private val numeroPartiel = AtomicInteger(0)
+    // Traduction provisoire : une seule en cours à la fois, la plus récente attend derrière
+    private val traductionEnCours = AtomicBoolean(false)
+    @Volatile private var partielEnAttente: Partiel? = null
+    // Incrémentée à chaque phrase complète : les provisoires plus anciennes sont ignorées
+    @Volatile private var generation = 0
 
     private lateinit var fenetre: WindowManager
     private var sousTitres: TextView? = null
@@ -227,45 +234,84 @@ class TraductionService : Service() {
             val lus = recorder?.read(tampon, 0, tampon.size) ?: break
             if (lus <= 0) continue
 
-            val frames = lus / 2
-            val sortie = ByteArray(((frames + FACTEUR - 1) / FACTEUR) * 2)
-            var o = 0
-            var f = 0
-            while (f < frames) {
-                val gauche = tampon[2 * f].toInt()
-                val droite = tampon[2 * f + 1].toInt()
-                val mono = ((gauche + droite) / 2).toShort().toInt()
-                sortie[o] = (mono and 0xFF).toByte()
-                sortie[o + 1] = ((mono shr 8) and 0xFF).toByte()
-                o += 2
-                f += FACTEUR // sous-échantillonnage simple
-            }
+            val octets = reduireEnMono16k(tampon, lus)
 
             val reco = reconnaissance ?: break
-            if (reco.acceptWaveForm(sortie, o)) {
+            if (reco.acceptWaveForm(octets, octets.size)) {
                 val texte = JSONObject(reco.result).optString("text")
-                if (texte.isNotBlank()) traduire(texte, definitive = true)
+                if (texte.isNotBlank()) traduireFinale(texte)
                 dernierPartiel = ""
             } else {
                 val partiel = JSONObject(reco.partialResult).optString("partial")
                 if (partiel.isNotBlank() && partiel != dernierPartiel) {
                     dernierPartiel = partiel
-                    traduire(partiel, definitive = false)
+                    traduirePartiel(partiel)
                 }
             }
         }
     }
 
-    private fun traduire(texteSource: String, definitive: Boolean) {
+    /**
+     * Passe le son de 48 kHz stéréo à 16 kHz mono.
+     * Chaque échantillon de sortie est la moyenne de 3 échantillons consécutifs (filtre passe-bas
+     * simple), ce qui évite le repliement de fréquences que causait l'ancien sous-échantillonnage.
+     */
+    private fun reduireEnMono16k(src: ShortArray, lus: Int): ByteArray {
+        val frames = lus / 2
+        val nbSorties = frames / FACTEUR
+        val sortie = ByteArray(nbSorties * 2)
+        for (s in 0 until nbSorties) {
+            var somme = 0
+            val debut = s * FACTEUR
+            for (k in 0 until FACTEUR) {
+                val i = debut + k
+                somme += (src[2 * i] + src[2 * i + 1]) / 2
+            }
+            val mono = somme / FACTEUR
+            sortie[2 * s] = (mono and 0xFF).toByte()
+            sortie[2 * s + 1] = ((mono shr 8) and 0xFF).toByte()
+        }
+        return sortie
+    }
+
+    /** Phrase complète : traduction prioritaire, elle remplace tout le provisoire en cours. */
+    private fun traduireFinale(texteSource: String) {
+        generation++
+        partielEnAttente = null
         val t = traducteur ?: return
-        val numero = if (definitive) 0 else numeroPartiel.incrementAndGet()
-        t.translate(texteSource)
+        t.translate(texteSource).addOnSuccessListener { fr ->
+            afficher(fr)
+            if (lireAVoix) {
+                tts?.speak(fr, TextToSpeech.QUEUE_ADD, null, System.nanoTime().toString())
+            }
+        }
+    }
+
+    /**
+     * Traduction provisoire : une seule à la fois. Si de nouveaux mots arrivent pendant
+     * qu'une traduction tourne, seul le plus récent est gardé et traduit ensuite.
+     */
+    private fun traduirePartiel(texte: String) {
+        partielEnAttente = Partiel(texte, generation)
+        if (traductionEnCours.compareAndSet(false, true)) lancerTraductionPartielle()
+    }
+
+    private fun lancerTraductionPartielle() {
+        val p = partielEnAttente
+        partielEnAttente = null
+        val t = traducteur
+        if (p == null || t == null) {
+            traductionEnCours.set(false)
+            return
+        }
+        t.translate(p.texte)
             .addOnSuccessListener { fr ->
-                if (definitive || numero == numeroPartiel.get()) afficher(fr)
-                // Seules les phrases complètes sont lues à voix haute
-                if (definitive && lireAVoix) {
-                    tts?.speak(fr, TextToSpeech.QUEUE_ADD, null, System.nanoTime().toString())
-                }
+                // Affiché seulement si aucun texte plus récent n'attend et si la phrase n'est pas terminée
+                if (partielEnAttente == null && p.generation == generation) afficher(fr)
+            }
+            .addOnCompleteListener {
+                if (partielEnAttente != null) lancerTraductionPartielle()
+                else traductionEnCours.set(false)
             }
     }
 
