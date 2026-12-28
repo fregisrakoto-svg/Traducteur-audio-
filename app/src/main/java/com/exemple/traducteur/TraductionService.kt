@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.TextView
@@ -35,6 +36,7 @@ import java.io.File
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
 
 class TraductionService : Service() {
@@ -46,12 +48,19 @@ class TraductionService : Service() {
         const val EXTRA_DATA = "data"
         const val EXTRA_LANGUE = "langue"
         const val EXTRA_VOCAL = "vocal"
+        const val EXTRA_VITESSE = "vitesse"
+        const val EXTRA_TAILLE = "taille"
 
         private const val CANAL_ID = "traduction"
         private const val NOTIF_ID = 1
         private const val FREQ_CAPTURE = 48000   // fréquence de capture système
         private const val FREQ_VOSK = 16000      // fréquence attendue par Vosk
         private const val FACTEUR = FREQ_CAPTURE / FREQ_VOSK // = 3
+
+        // Réglages de détection de fin de phrase (à ajuster par essais)
+        private const val SEUIL_SILENCE = 250.0  // amplitude en dessous de laquelle c'est du silence
+        private const val DELAI_SILENCE_MS = 400L // silence après lequel la phrase est validée
+        private const val MAX_FILE_VOCALE = 2     // au-delà, la file vocale est vidée
     }
 
     /** Une traduction provisoire en attente, avec la génération de phrase à laquelle elle appartient. */
@@ -64,14 +73,17 @@ class TraductionService : Service() {
     private var traducteur: Translator? = null
     private var tts: TextToSpeech? = null
     private var lireAVoix = false
+    private var vitesseVoix = 1.0f
+    private var tailleTexte = 18f
     private var thread: Thread? = null
     @Volatile private var actif = false
 
-    // Traduction provisoire : une seule en cours à la fois, la plus récente attend derrière
     private val traductionEnCours = AtomicBoolean(false)
     @Volatile private var partielEnAttente: Partiel? = null
-    // Incrémentée à chaque phrase complète : les provisoires plus anciennes sont ignorées
     @Volatile private var generation = 0
+
+    // Nombre de phrases en attente de lecture vocale
+    private val enFileVocale = AtomicInteger(0)
 
     private lateinit var fenetre: WindowManager
     private var sousTitres: TextView? = null
@@ -102,6 +114,8 @@ class TraductionService : Service() {
 
         val langue = Langues.parCode(intent.getStringExtra(EXTRA_LANGUE) ?: "en")
         lireAVoix = intent.getBooleanExtra(EXTRA_VOCAL, false)
+        vitesseVoix = intent.getFloatExtra(EXTRA_VITESSE, 1.0f)
+        tailleTexte = intent.getFloatExtra(EXTRA_TAILLE, 18f)
         if (lireAVoix) initialiserVoix()
 
         val mpm = getSystemService(MediaProjectionManager::class.java)
@@ -128,21 +142,44 @@ class TraductionService : Service() {
         }
     }
 
-    /** Prépare la lecture vocale en français. Le son de la voix n'est pas capturé, donc pas de boucle. */
+    /** Prépare la lecture vocale en français, à la vitesse choisie. */
     private fun initialiserVoix() {
         tts = TextToSpeech(this) { statut ->
-            if (statut == TextToSpeech.SUCCESS) {
-                tts?.language = Locale.FRANCE
-                tts?.setAudioAttributes(
+            val moteur = tts
+            if (moteur != null && statut == TextToSpeech.SUCCESS) {
+                moteur.language = Locale.FRANCE
+                moteur.setSpeechRate(vitesseVoix)
+                moteur.setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
-            } else {
+                moteur.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String?) {}
+                    override fun onDone(id: String?) { decrementerFileVocale() }
+                    override fun onError(id: String?) { decrementerFileVocale() }
+                })
+            } else if (statut != TextToSpeech.SUCCESS) {
                 afficher("Synthèse vocale indisponible")
             }
         }
+    }
+
+    /** Ajoute une phrase à la file de lecture. Si la file est trop longue, on repart à neuf. */
+    private fun lireVoix(texte: String) {
+        val moteur = tts ?: return
+        if (enFileVocale.get() >= MAX_FILE_VOCALE) {
+            moteur.stop()
+            enFileVocale.set(0)
+        }
+        enFileVocale.incrementAndGet()
+        val resultat = moteur.speak(texte, TextToSpeech.QUEUE_ADD, null, System.nanoTime().toString())
+        if (resultat == TextToSpeech.ERROR) decrementerFileVocale()
+    }
+
+    private fun decrementerFileVocale() {
+        if (enFileVocale.get() > 0) enFileVocale.decrementAndGet()
     }
 
     /** Télécharge et décompresse le modèle Vosk de la langue s'il n'est pas déjà présent. */
@@ -224,23 +261,39 @@ class TraductionService : Service() {
     }
 
     /**
-     * Lit l'audio stéréo 48 kHz, le passe en mono 16 kHz et le donne à Vosk.
-     * Les mots en cours sont traduits tout de suite ; la phrase complète remplace ensuite.
+     * Lit l'audio, le passe en mono 16 kHz et le donne à Vosk.
+     * Valide la phrase dès que Vosk le fait, ou dès qu'un silence assez long est détecté.
      */
     private fun boucleAudio() {
         val tampon = ShortArray(8192)
         var dernierPartiel = ""
+        var dernierSon = 0L
+        var parle = false
         while (actif) {
             val lus = recorder?.read(tampon, 0, tampon.size) ?: break
             if (lus <= 0) continue
 
             val octets = reduireEnMono16k(tampon, lus)
+            val silence = energie(octets) < SEUIL_SILENCE
+            val maintenant = System.currentTimeMillis()
+            if (!silence) {
+                dernierSon = maintenant
+                parle = true
+            }
 
             val reco = reconnaissance ?: break
             if (reco.acceptWaveForm(octets, octets.size)) {
+                // Vosk a validé la phrase lui-même
                 val texte = JSONObject(reco.result).optString("text")
                 if (texte.isNotBlank()) traduireFinale(texte)
                 dernierPartiel = ""
+                parle = false
+            } else if (parle && silence && maintenant - dernierSon > DELAI_SILENCE_MS) {
+                // Silence assez long : on valide la phrase sans attendre Vosk
+                val texte = JSONObject(reco.finalResult).optString("text")
+                if (texte.isNotBlank()) traduireFinale(texte)
+                dernierPartiel = ""
+                parle = false
             } else {
                 val partiel = JSONObject(reco.partialResult).optString("partial")
                 if (partiel.isNotBlank() && partiel != dernierPartiel) {
@@ -251,10 +304,22 @@ class TraductionService : Service() {
         }
     }
 
+    /** Amplitude moyenne (RMS) d'un bloc audio 16 bits : sert à détecter les silences. */
+    private fun energie(octets: ByteArray): Double {
+        val n = octets.size / 2
+        if (n == 0) return 0.0
+        var somme = 0.0
+        for (i in 0 until n) {
+            val s = ((octets[2 * i + 1].toInt() shl 8) or (octets[2 * i].toInt() and 0xFF))
+                .toShort().toDouble()
+            somme += s * s
+        }
+        return Math.sqrt(somme / n)
+    }
+
     /**
      * Passe le son de 48 kHz stéréo à 16 kHz mono.
-     * Chaque échantillon de sortie est la moyenne de 3 échantillons consécutifs (filtre passe-bas
-     * simple), ce qui évite le repliement de fréquences que causait l'ancien sous-échantillonnage.
+     * Chaque échantillon de sortie est la moyenne de 3 échantillons consécutifs (filtre passe-bas simple).
      */
     private fun reduireEnMono16k(src: ShortArray, lus: Int): ByteArray {
         val frames = lus / 2
@@ -274,23 +339,18 @@ class TraductionService : Service() {
         return sortie
     }
 
-    /** Phrase complète : traduction prioritaire, elle remplace tout le provisoire en cours. */
+    /** Phrase complète : traduction prioritaire, elle remplace le provisoire et est lue à voix haute. */
     private fun traduireFinale(texteSource: String) {
         generation++
         partielEnAttente = null
         val t = traducteur ?: return
         t.translate(texteSource).addOnSuccessListener { fr ->
             afficher(fr)
-            if (lireAVoix) {
-                tts?.speak(fr, TextToSpeech.QUEUE_ADD, null, System.nanoTime().toString())
-            }
+            if (lireAVoix) lireVoix(fr)
         }
     }
 
-    /**
-     * Traduction provisoire : une seule à la fois. Si de nouveaux mots arrivent pendant
-     * qu'une traduction tourne, seul le plus récent est gardé et traduit ensuite.
-     */
+    /** Traduction provisoire : une seule à la fois, seule la plus récente est gardée. */
     private fun traduirePartiel(texte: String) {
         partielEnAttente = Partiel(texte, generation)
         if (traductionEnCours.compareAndSet(false, true)) lancerTraductionPartielle()
@@ -306,7 +366,6 @@ class TraductionService : Service() {
         }
         t.translate(p.texte)
             .addOnSuccessListener { fr ->
-                // Affiché seulement si aucun texte plus récent n'attend et si la phrase n'est pas terminée
                 if (partielEnAttente == null && p.generation == generation) afficher(fr)
             }
             .addOnCompleteListener {
@@ -324,7 +383,7 @@ class TraductionService : Service() {
         val vue = TextView(this).apply {
             setBackgroundColor(Color.argb(170, 0, 0, 0))
             setTextColor(Color.WHITE)
-            textSize = 18f
+            textSize = tailleTexte
             setPadding(32, 24, 32, 24)
             text = "Chargement…"
         }
@@ -353,6 +412,7 @@ class TraductionService : Service() {
         modele?.close(); modele = null
         traducteur?.close(); traducteur = null
         tts?.stop(); tts?.shutdown(); tts = null
+        enFileVocale.set(0)
         projection?.stop(); projection = null
         sousTitres?.let { try { fenetre.removeView(it) } catch (_: Exception) {} }
         sousTitres = null
